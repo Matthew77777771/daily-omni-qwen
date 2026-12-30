@@ -1,14 +1,46 @@
 #!/usr/bin/env bash
+# Runs the Daily-Omni test with Qwen2.5-Omni-7B-AWQ.
+# Creates the environment automatically on first run. Extra args are passed to testmodel.py.
 set -euo pipefail
 
-source .venv-qwen/bin/activate
+cd "$(dirname "$0")/.."
+VENV=.venv-qwen
+
+if [ ! -d "$VENV" ]; then
+  echo "No $VENV found - running setup first..."
+  bash scripts/setup_env.sh
+fi
+
+if [ -f "$VENV/bin/activate" ]; then
+  source "$VENV/bin/activate"
+else
+  source "$VENV/Scripts/activate"
+fi
+
+# Fail early with a clear message instead of deep inside the script.
+python -c "import torch, transformers" 2>/dev/null || {
+  echo "ERROR: packages missing in $VENV. Delete $VENV and re-run, or run scripts/setup_env.sh." >&2
+  exit 1
+}
+python -c "import torch, sys; sys.exit(0 if torch.cuda.is_available() else 1)" || {
+  echo "ERROR: PyTorch cannot see a CUDA GPU. Check the NVIDIA driver (nvidia-smi)." >&2
+  exit 1
+}
+
+VIDEO_DIR="./data/daily_omni/Videos"
+QA_JSON="./data/daily_omni/qa.json"
+if [ ! -d "$VIDEO_DIR" ] || [ ! -f "$QA_JSON" ]; then
+  echo "ERROR: dataset not found. Expected $VIDEO_DIR and $QA_JSON (data/ is not in git - copy it over)." >&2
+  exit 1
+fi
+
 mkdir -p outputs logs
 TIMESTAMP=$(date +"%Y%m%d_%H%M%S")
 LOG_FILE="logs/run_${TIMESTAMP}.log"
 
 python src/testmodel.py \
-  --video_base_dir "./data/daily_omni/Videos" \
-  --json_file_path "./data/daily_omni/qa.json" \
+  --video_base_dir "$VIDEO_DIR" \
+  --json_file_path "$QA_JSON" \
   --model_name_or_path "Qwen/Qwen2.5-Omni-7B-AWQ" \
   --input_mode "all" \
   --attn_implementation "sdpa" \
