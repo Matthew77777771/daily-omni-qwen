@@ -33,7 +33,8 @@ fi
 
 python -m pip install --upgrade pip setuptools wheel
 python -m pip install torch==2.6.0 torchvision torchaudio --index-url https://download.pytorch.org/whl/cu124
-python -m pip install transformers==4.52.3 accelerate "qwen-omni-utils[decord]" tqdm datasets zstandard
+# librosa 1.0 dropped audioread, which qwen-omni-utils imports and passes to librosa.load.
+python -m pip install transformers==4.52.3 accelerate librosa==0.11.0 "qwen-omni-utils[decord]" tqdm datasets zstandard
 # autoawq is source-only and pins torch==2.3.1, which would downgrade torch.
 # Build it against the torch installed above and don't let it touch dependencies.
 python -m pip install --no-deps --no-build-isolation autoawq
