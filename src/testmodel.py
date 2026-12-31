@@ -69,7 +69,14 @@ def get_effective_input_mode(args):
 
 def get_video_sampling_overrides(args, video_duration):
     if not getattr(args, "use_vllm", False):
-        return None
+        # Transformers path: optional global sampling settings (e.g. the HyperPrune
+        # paper's protocol is --video_fps 1 --video_max_pixels 200704).
+        overrides = {}
+        if args.video_fps is not None:
+            overrides["fps"] = args.video_fps
+        if args.video_max_pixels is not None:
+            overrides["max_pixels"] = args.video_max_pixels
+        return overrides or None
     if video_duration != "60s":
         return None
     return {
@@ -243,8 +250,10 @@ def save_item_results_jsonl(results, output_path):
 
 
 # Modified to use args for configuration
-def test_all_questions(model, processor, args, sampling_params=None):
+def test_all_questions(model, processor, args, sampling_params=None, pruner=None):
     """Tests all questions in the file using configuration from args."""
+    prune_kept = 0
+    prune_total = 0
     qa_type_count = {}
     qa_type_correct = {}
     video_cat_count = {}
@@ -310,6 +319,7 @@ def test_all_questions(model, processor, args, sampling_params=None):
         api_call_failed=False,
         skipped=False,
         reason=None,
+        prune_stats=None,
     ):
         record = {
             "item_index": item_meta.get("idx"),
@@ -329,6 +339,8 @@ def test_all_questions(model, processor, args, sampling_params=None):
         }
         if args.save_raw_output:
             record["raw_output"] = raw_output
+        if prune_stats is not None:
+            record["prune"] = prune_stats
         item_results.append(record)
         # Save as we go so a crash hours in doesn't lose everything; rewritten in full at the end.
         if args.item_results_path:
@@ -449,6 +461,8 @@ def test_all_questions(model, processor, args, sampling_params=None):
         )
         model_answer = None # Initialize model_answer
         decoded_text = ""
+        if pruner is not None:
+            pruner.last_stats = None
         try:
             max_engine_restarts = args.vllm_engine_restart_retries if args.use_vllm else 0
             for attempt in range(max_engine_restarts + 1):
@@ -542,7 +556,11 @@ def test_all_questions(model, processor, args, sampling_params=None):
             api_call_failed=False,
             skipped=False,
             reason=None,
+            prune_stats=pruner.last_stats if pruner is not None else None,
         )
+        if pruner is not None and pruner.last_stats and pruner.last_stats.get("realised_retention") is not None:
+            prune_kept += pruner.last_stats["kept_video"] + pruner.last_stats["kept_audio"]
+            prune_total += pruner.last_stats["n_video"] + pruner.last_stats["n_audio"]
 
     # --- Results Reporting ---
     print("\n--- Evaluation Summary ---")
@@ -552,6 +570,13 @@ def test_all_questions(model, processor, args, sampling_params=None):
     else:
         print("Overall Accuracy: 0/0 = N/A (No questions processed successfully)")
     print(f"(Total items: {total_questions}, Skipped/Failed items: {failed})")
+    if pruner is not None:
+        realised = f"{prune_kept / prune_total:.2%}" if prune_total else "N/A"
+        print(
+            f"HyperPrune: requested retention {pruner.retention_ratio:.2%}, "
+            f"realised {realised} of audio-visual tokens ({prune_kept}/{prune_total}), "
+            f"switch={pruner.switch}"
+        )
 
 
     print("\n--- Accuracy by QA Type ---")
@@ -896,8 +921,34 @@ if __name__ == "__main__":
     )
     parser.add_argument(
         '--disable_audio_output',
-        action='store_true', # Flag to disable audio generation capability
+        action='store_true', # Flag to disable audio generation capability (skips loading the Talker)
         help='Disable audio output generation capability during transformers model loading.'
+    )
+    # --- HyperPrune (token compression) ---
+    parser.add_argument(
+        '--retention_ratio',
+        type=float,
+        default=None,
+        help='HyperPrune: fraction of audio-visual tokens to keep, e.g. 0.05. Omit for no pruning.'
+    )
+    parser.add_argument(
+        '--prune_switch',
+        type=float,
+        default=0.10,
+        help='HyperPrune: at or below this retention, video and audio share one pooled budget (paper: 0.10).'
+    )
+    # --- Video sampling (transformers path) ---
+    parser.add_argument(
+        '--video_fps',
+        type=float,
+        default=None,
+        help='Video frames sampled per second (qwen_omni_utils default 2.0; paper uses 1).'
+    )
+    parser.add_argument(
+        '--video_max_pixels',
+        type=int,
+        default=None,
+        help='Max pixels per video frame (paper uses 200704).'
     )
     parser.add_argument(
         '--max_items',
@@ -982,4 +1033,13 @@ if __name__ == "__main__":
         traceback.print_exc()
         sys.exit(1)
 
-    test_all_questions(model, processor, args, sampling_params=sampling_params)
+    pruner = None
+    if args.retention_ratio is not None:
+        if args.use_vllm:
+            print("Error: --retention_ratio works with the Transformers backend only, not --use_vllm.")
+            sys.exit(1)
+        from hyperprune import HyperPrune
+        pruner = HyperPrune(model.thinker, args.retention_ratio, switch=args.prune_switch)
+        print(f"HyperPrune enabled: retention={args.retention_ratio}, switch={args.prune_switch}")
+
+    test_all_questions(model, processor, args, sampling_params=sampling_params, pruner=pruner)
