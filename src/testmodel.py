@@ -1,7 +1,9 @@
 import torch
 # Updated imports for Qwen2.5 Omni
+from transformers import Qwen2_5OmniConfig
 from transformers import Qwen2_5OmniProcessor
 from transformers import Qwen2_5OmniForConditionalGeneration
+from transformers.models.qwen2_5_omni import modeling_qwen2_5_omni
 # Assuming qwen_omni_utils contains process_mm_info
 # Make sure this import works in your environment
 try:
@@ -19,6 +21,7 @@ import tqdm
 import os
 import re
 import time
+import traceback
 
 # --- Removed Global Variables ---
 # video_base_dir='/data/Videos'
@@ -179,7 +182,7 @@ def generate_answer_transformers(model, processor, conversation, args):
         **inputs,
         use_audio_in_video=effective_use_audio_in_video,
         return_audio=False,
-        max_new_tokens=args.max_new_tokens,
+        thinker_max_new_tokens=args.max_new_tokens,  # plain max_new_tokens is ignored (defaults to 1024)
         num_beams=1,
         do_sample=False,
         eos_token_id=processor.tokenizer.eos_token_id,
@@ -280,7 +283,8 @@ def test_all_questions(model, processor, args, sampling_params=None):
         video_cat_correct[video_category] = 0
     # ----------------------------------------------
 
-    data = data[:5] # Keep for debugging if needed
+    if args.max_items is not None:
+        data = data[:args.max_items]
     total_questions = len(data)
     correct_answers = 0
     failed = 0
@@ -326,6 +330,10 @@ def test_all_questions(model, processor, args, sampling_params=None):
         if args.save_raw_output:
             record["raw_output"] = raw_output
         item_results.append(record)
+        # Save as we go so a crash hours in doesn't lose everything; rewritten in full at the end.
+        if args.item_results_path:
+            with open(args.item_results_path, "a", encoding="utf-8") as f:
+                f.write(json.dumps(record, ensure_ascii=False) + "\n")
 
 
     for idx, item in enumerate(tqdm.tqdm(data, desc="Evaluating Questions")):
@@ -598,13 +606,64 @@ def _is_flash_attn_error(exc):
     return any(marker in msg for marker in markers)
 
 
+def _vision_sdpa_forward(self, hidden_states, cu_seqlens, rotary_pos_emb=None):
+    """Same result as transformers' vision SDPA, but attends within each block separately.
+
+    The original builds a seq x seq mask over the whole video, which needs ~77 GiB for a
+    30s clip even though attention never crosses the blocks given by cu_seqlens.
+    """
+    seq_length = hidden_states.shape[0]
+    q = self.q(hidden_states).reshape(seq_length, self.num_heads, -1)
+    k = self.k(hidden_states).reshape(seq_length, self.num_heads, -1)
+    v = self.v(hidden_states).reshape(seq_length, self.num_heads, -1)
+    q = modeling_qwen2_5_omni.apply_rotary_pos_emb_vision(q.unsqueeze(0), rotary_pos_emb).squeeze(0)
+    k = modeling_qwen2_5_omni.apply_rotary_pos_emb_vision(k.unsqueeze(0), rotary_pos_emb).squeeze(0)
+
+    lengths = (cu_seqlens[1:] - cu_seqlens[:-1]).tolist()
+    outputs = []
+    for q_b, k_b, v_b in zip(q.split(lengths), k.split(lengths), v.split(lengths)):
+        out = torch.nn.functional.scaled_dot_product_attention(
+            q_b.transpose(0, 1).unsqueeze(0),
+            k_b.transpose(0, 1).unsqueeze(0),
+            v_b.transpose(0, 1).unsqueeze(0),
+        )
+        outputs.append(out.squeeze(0).transpose(0, 1))
+    return self.proj(torch.cat(outputs).reshape(seq_length, -1))
+
+
+modeling_qwen2_5_omni.Qwen2_5OmniVisionSdpaAttention.forward = _vision_sdpa_forward
+
+
+def _score_last_token_only(model):
+    """Generation only uses the last position; scoring all ~18k of a 60s clip wastes ~5.5 GiB."""
+    model.thinker.lm_head.register_forward_pre_hook(lambda _module, inputs: (inputs[0][:, -1:],))
+
+
+def _load_qwen_omni_config(model_name_or_path, enable_audio_output):
+    config = Qwen2_5OmniConfig.from_pretrained(
+        model_name_or_path, enable_audio_output=enable_audio_output
+    )
+    # The AWQ checkpoint only quantizes the text model, but its config excludes just "visual".
+    # Without this, the audio encoder is built as AWQ layers and silently gets random weights.
+    quant = getattr(config, "quantization_config", None)
+    if isinstance(quant, dict) and quant.get("quant_method") == "awq":
+        skip = list(quant.get("modules_to_not_convert") or [])
+        for name in ("visual", "audio_tower", "talker", "token2wav"):
+            if name not in skip:
+                skip.append(name)
+        quant["modules_to_not_convert"] = skip
+    return config
+
+
 def _load_qwen_omni_model(model_name_or_path, device, dtype, attn_impl, enable_audio_output):
+    config = _load_qwen_omni_config(model_name_or_path, enable_audio_output)
+
     # Keep compatibility across transformers versions that renamed torch_dtype -> dtype.
     def _try_load(chosen_attn):
         load_kwargs = {
             "device_map": device,
             "dtype": dtype,
-            "enable_audio_output": enable_audio_output,
+            "config": config,
         }
         if chosen_attn is not None:
             load_kwargs["attn_implementation"] = chosen_attn
@@ -837,8 +896,14 @@ if __name__ == "__main__":
     )
     parser.add_argument(
         '--disable_audio_output',
-        action='store_false', # Flag to disable audio generation capability
+        action='store_true', # Flag to disable audio generation capability
         help='Disable audio output generation capability during transformers model loading.'
+    )
+    parser.add_argument(
+        '--max_items',
+        type=int,
+        default=None,
+        help='Only evaluate the first N questions (quick test). Default: all.'
     )
     parser.add_argument(
         '--item_results_path',
@@ -909,10 +974,12 @@ if __name__ == "__main__":
                 attn_impl=attn_impl,
                 enable_audio_output=not args.disable_audio_output,
             )
+            _score_last_token_only(model)
             resolved_attn_label = resolved_attn_impl if resolved_attn_impl is not None else "None (model default)"
             print(f"Loaded model with attention implementation: {resolved_attn_label}")
     except Exception as e:
-        print(f"Error loading backend: {e}")
+        print(f"Error loading backend: {type(e).__name__}: {e}")
+        traceback.print_exc()
         sys.exit(1)
 
     test_all_questions(model, processor, args, sampling_params=sampling_params)

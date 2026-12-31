@@ -34,6 +34,18 @@ if [ ! -d "$VIDEO_DIR" ] || [ ! -f "$QA_JSON" ]; then
   exit 1
 fi
 
+# Keep the ~12 GB model on this PC's local disk: the network home quota is too small.
+# Override by setting HF_HUB_CACHE. If /var/tmp gets cleaned, the model re-downloads.
+if [ -z "${HF_HUB_CACHE:-}" ] && [ -z "${HF_HOME:-}" ] && [ "$(uname -s)" = "Linux" ]; then
+  LOCAL_HF="/var/tmp/$(id -un)-huggingface"
+  mkdir -p -m 700 "$LOCAL_HF"
+  if [ ! -O "$LOCAL_HF" ]; then
+    echo "ERROR: $LOCAL_HF belongs to another user. Set HF_HUB_CACHE to a folder you own." >&2
+    exit 1
+  fi
+  export HF_HUB_CACHE="$LOCAL_HF/hub"
+fi
+
 mkdir -p outputs logs
 TIMESTAMP=$(date +"%Y%m%d_%H%M%S")
 LOG_FILE="logs/run_${TIMESTAMP}.log"
