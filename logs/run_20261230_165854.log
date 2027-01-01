@@ -1,0 +1,2 @@
+Warning: qwen_omni_utils not found. Multimedia processing might fail.
+Error: qwen_omni_utils is required. Install it with `pip install qwen-omni-utils`.

@@ -1,7 +1,5 @@
 .venv/
 .venv-qwen/
 data/
-outputs/
-logs/
 __pycache__/
 *.pyc
