@@ -15,12 +15,14 @@ def rescale(scores):
     return (scores - low) / (high - low + 1e-8)
 
 
-def fixed_split(embeddings, video_index, audio_index, retention_ratio):
+def fixed_split(embeddings, video_index, audio_index, retention_ratio, min_audio = 0.0):
     """Keep the same fraction of video and of audio."""
+    # Set audio floor but always leave 5% of tokens for the video
     num_tokens = round((len(video_index) + len(audio_index)) * retention_ratio)
-    num_video = round(len(video_index) * retention_ratio)
-    num_audio = num_tokens - num_video
-
+    audio_floor = min(round(len(audio_index) * min_audio), round(num_tokens * 0.95))
+    num_audio = max(audio_floor, round(len(audio_index) * retention_ratio))
+    num_video = num_tokens - num_audio
+    
     video_scores = distinctiveness(embeddings[video_index])
     audio_scores = distinctiveness(embeddings[audio_index])
     top_video = video_index[torch.topk(video_scores, num_video).indices]
@@ -50,23 +52,25 @@ def add_text_tokens(embeddings, video_index, audio_index, chosen):
     return keep.nonzero().flatten()
 
 
-def select_keep_indices(embeddings, video_index, audio_index, retention_ratio, switch=0.10):
+def select_keep_indices(embeddings, video_index, audio_index, retention_ratio, switch=0.10, min_audio=None):
     """Return the positions of all tokens to keep."""
     has_both = len(video_index) > 0 and len(audio_index) > 0
-    if retention_ratio <= switch and has_both:
+    # If a minimum audio share is chosen then fixed split is always used.
+    if retention_ratio <= switch and has_both and min_audio is None:
         chosen = pooled_ranking(embeddings, video_index, audio_index, retention_ratio)
     else:
-        chosen = fixed_split(embeddings, video_index, audio_index, retention_ratio)
+        chosen = fixed_split(embeddings, video_index, audio_index, retention_ratio, min_audio or 0.0)
     return add_text_tokens(embeddings, video_index, audio_index, chosen)
 
 
 class HyperPrune:
-    def __init__(self, thinker, retention_ratio, switch=0.10):
+    def __init__(self, thinker, retention_ratio, switch=0.10, min_audio=None):
         if not 0 < retention_ratio <= 1:
             raise ValueError("retention_ratio must be above 0 and at most 1.")
         self.thinker = thinker
         self.retention_ratio = retention_ratio
         self.switch = switch
+        self.min_audio = min_audio
         self.config = thinker.config
         self._input_ids = None
         self.last_stats = None  # token counts for the most recent prompt, saved by testmodel.py
@@ -102,7 +106,7 @@ class HyperPrune:
         audio_index = (self._input_ids[0] == self.config.audio_token_id).nonzero().flatten()
 
         # Select indices to keep
-        keep_indices = select_keep_indices(embeddings[0], video_index, audio_index, self.retention_ratio, self.switch)
+        keep_indices = select_keep_indices(embeddings[0], video_index, audio_index, self.retention_ratio, self.switch, self.min_audio)
 
         # Record how many tokens were kept, so each question's result shows the before and after counts.
         kept_video = torch.isin(keep_indices, video_index).sum().item()
@@ -116,7 +120,7 @@ class HyperPrune:
             "kept_video": kept_video,
             "kept_audio": kept_audio,
             "realised_retention": (kept_video + kept_audio) / num_av if num_av else None,
-            "policy": "pooled" if self.retention_ratio <= self.switch and len(video_index) and len(audio_index) else "fixed",
+            "policy": "pooled" if self.retention_ratio <= self.switch and len(video_index) and len(audio_index) and self.min_audio is None else "fixed",
         }
 
         # Update kwargs to keep only the selected tokens

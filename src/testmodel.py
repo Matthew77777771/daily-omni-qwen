@@ -16,6 +16,7 @@ from typing import List, Dict, Any
 import sys
 # sys.path.append('./') # Keep if qwen_omni_utils is in the current dir
 import argparse # Import argparse
+import inspect
 import json
 import tqdm
 import os
@@ -57,10 +58,10 @@ def get_audio_path(video_id, base_path):
     return os.path.join(base_path, video_id, f'{video_id}_audio.wav')
 
 
-def get_effective_use_audio_in_video(_args):
-    # The CLI now uses explicit modality selection only:
+def get_effective_use_audio_in_video(args):
     # visual = video frames only, audio = audio only, all = both.
-    return False
+    # With both, --interleave_av puts them on one shared clock; otherwise audio follows the video.
+    return args.interleave_av and args.input_mode == "all" and not args.use_vllm
 
 
 def get_effective_input_mode(args):
@@ -163,11 +164,23 @@ def build_vllm_inputs(processor, conversation, use_audio_in_video):
 
 def generate_answer_transformers(model, processor, conversation, args):
     effective_use_audio_in_video = get_effective_use_audio_in_video(args)
+    # Always load the separate audio file, so this never needs ffmpeg to read sound from the mp4.
+    audios, images, videos = process_mm_info(conversation, use_audio_in_video=False)
+
+    processor_kwargs = {}
+    if effective_use_audio_in_video:
+        # Drop the audio item from the prompt text only: the processor places the audio
+        # tokens between the video tokens instead.
+        conversation = [
+            {**msg, "content": [c for c in msg["content"] if c["type"] != "audio"]}
+            for msg in conversation
+        ]
+        # The processor assumes 2 fps unless told, which would put video and audio out of step.
+        if args.video_fps is not None:
+            processor_kwargs["fps"] = args.video_fps
+
     text = processor.apply_chat_template(
         conversation, add_generation_prompt=True, tokenize=False
-    )
-    audios, images, videos = process_mm_info(
-        conversation, use_audio_in_video=effective_use_audio_in_video
     )
     inputs = processor(
         text=text,
@@ -177,6 +190,7 @@ def generate_answer_transformers(model, processor, conversation, args):
         return_tensors="pt",
         padding=True,
         use_audio_in_video=effective_use_audio_in_video,
+        **processor_kwargs,
     )
     for key, value in list(inputs.items()):
         if isinstance(value, torch.Tensor):
@@ -303,6 +317,7 @@ def test_all_questions(model, processor, args, sampling_params=None, pruner=None
     print(f"Starting evaluation on {args.json_file_path}...")
     print(f"Using video base directory: {args.video_base_dir}")
     print(f"Input mode: {args.input_mode}")
+    print(f"Audio and video interleaved: {get_effective_use_audio_in_video(args)}")
     effective_input_mode = get_effective_input_mode(args)
     if effective_input_mode != args.input_mode:
         print(
@@ -336,6 +351,15 @@ def test_all_questions(model, processor, args, sampling_params=None, pruner=None
             "video_category": item_meta.get("video_category"),
             "video_duration": item_meta.get("video_duration"),
             "input_mode": item_meta.get("input_mode"),
+            "settings": {
+                "retention_ratio": args.retention_ratio,
+                "min_audio": args.min_audio,
+                "prune_switch": args.prune_switch,
+                "interleave_av": args.interleave_av,
+                "video_fps": args.video_fps,
+                "video_max_pixels": args.video_max_pixels,
+                "precision": args.precision,
+            },
         }
         if args.save_raw_output:
             record["raw_output"] = raw_output
@@ -932,6 +956,12 @@ if __name__ == "__main__":
         help='HyperPrune: fraction of audio-visual tokens to keep, e.g. 0.05. Omit for no pruning.'
     )
     parser.add_argument(
+        '--min_audio',
+        type=float,
+        default=None,
+        help='HyperPrune: always keep at least this fraction of the audio tokens, e.g. 0.28. Replaces pooled ranking.'
+    )
+    parser.add_argument(
         '--prune_switch',
         type=float,
         default=0.10,
@@ -949,6 +979,11 @@ if __name__ == "__main__":
         type=int,
         default=None,
         help='Max pixels per video frame (paper uses 200704).'
+    )
+    parser.add_argument(
+        '--interleave_av',
+        action='store_true',
+        help='Interleave audio and video on one shared clock, as in the paper (needs --input_mode all).'
     )
     parser.add_argument(
         '--max_items',
@@ -971,6 +1006,18 @@ if __name__ == "__main__":
 
 
     args = parser.parse_args()
+    if args.interleave_av and (args.use_vllm or args.input_mode != "all"):
+        print("Error: --interleave_av needs --input_mode all and the Transformers backend.")
+        sys.exit(1)
+    if args.min_audio is not None:
+        if args.retention_ratio is None or not 0 <= args.min_audio <= 1:
+            print("Error: --min_audio must be between 0 and 1, and needs --retention_ratio.")
+            sys.exit(1)
+        # Check now, before spending time loading the model.
+        from hyperprune import HyperPrune
+        if "min_audio" not in inspect.signature(HyperPrune.__init__).parameters:
+            print("Error: HyperPrune in hyperprune.py has no min_audio argument yet.")
+            sys.exit(1)
     if args.vllm_engine_restart_retries < 0:
         print("Error: --vllm_engine_restart_retries must be >= 0.")
         sys.exit(1)
@@ -1039,7 +1086,10 @@ if __name__ == "__main__":
             print("Error: --retention_ratio works with the Transformers backend only, not --use_vllm.")
             sys.exit(1)
         from hyperprune import HyperPrune
-        pruner = HyperPrune(model.thinker, args.retention_ratio, switch=args.prune_switch)
-        print(f"HyperPrune enabled: retention={args.retention_ratio}, switch={args.prune_switch}")
+        prune_kwargs = {"switch": args.prune_switch}
+        if args.min_audio is not None:
+            prune_kwargs["min_audio"] = args.min_audio
+        pruner = HyperPrune(model.thinker, args.retention_ratio, **prune_kwargs)
+        print(f"HyperPrune enabled: retention={args.retention_ratio}, switch={args.prune_switch}, min_audio={args.min_audio}")
 
     test_all_questions(model, processor, args, sampling_params=sampling_params, pruner=pruner)

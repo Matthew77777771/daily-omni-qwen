@@ -48,7 +48,21 @@ fi
 
 mkdir -p outputs logs
 TIMESTAMP=$(date +"%Y%m%d_%H%M%S")
-LOG_FILE="logs/run_${TIMESTAMP}.log"
+
+# Put the main settings in the filenames, e.g. 20270102_010000_r0.05_minaudio0.28_interleaved
+RUN_NAME="$TIMESTAMP"
+PREV=""
+for ARG in "$@"; do
+  case "$PREV" in
+    --retention_ratio) RUN_NAME+="_r$ARG" ;;
+    --min_audio) RUN_NAME+="_minaudio$ARG" ;;
+    --input_mode) RUN_NAME+="_$ARG" ;;
+    --max_items) RUN_NAME+="_first$ARG" ;;
+  esac
+  if [ "$ARG" = --interleave_av ]; then RUN_NAME+="_interleaved"; fi
+  PREV="$ARG"
+done
+LOG_FILE="logs/run_${RUN_NAME}.log"
 
 python src/testmodel.py \
   --video_base_dir "$VIDEO_DIR" \
@@ -57,5 +71,5 @@ python src/testmodel.py \
   --input_mode "all" \
   --attn_implementation "sdpa" \
   --disable_audio_output \
-  --item_results_path "outputs/qwen25_omni_7b_awq_${TIMESTAMP}.jsonl" \
+  --item_results_path "outputs/qwen25_omni_7b_awq_${RUN_NAME}.jsonl" \
   "$@" 2>&1 | tee "$LOG_FILE"
